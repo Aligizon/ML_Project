@@ -1,8 +1,13 @@
 
 .vscode/
-
 .venv/
-
 .claude/
 
+notes/
+
 AutogluonModels/
+
+data/*
+!data/app_case_study.pcapng
+
+__pycache__/
