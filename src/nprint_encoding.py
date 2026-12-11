@@ -154,18 +154,12 @@ def is_client_hello(frame : Ether) -> bool:
             and handshake_type == DTLS_HANDSHAKE_TYPE_CLIENT_HELLO)
 
 
-def get_directions(addresses : list[tuple[str, str]], client_hellos : list[bool]) -> list[int]:
-    ''' Direction of every packet of one sample: 1 = sent by the DTLS client, 0 = sent by the server.
+def get_directions_by_ip(addresses : list[tuple[str, str]], first_client_hello : int) -> list[int]:
+    ''' Fallback of get_directions, used when no MAC address is in every packet.
 
         The server is the destination of the first ClientHello. We look for the server and not
         for the client, because the client can send from several addresses (WebRTC tries several
-        address pairs at once), while the server is one address.
-        If the sample has no ClientHello, the destination of the first packet is the server. '''
-    if True in client_hellos:
-        first_client_hello = client_hellos.index(True)
-    else:
-        first_client_hello = 0
-
+        address pairs at once), while the server is one address. '''
     _, server = addresses[first_client_hello]
 
     directions = []
@@ -174,6 +168,54 @@ def get_directions(addresses : list[tuple[str, str]], client_hellos : list[bool]
             directions.append(0)
         else:
             directions.append(1)
+
+    return directions
+
+
+def get_directions(addresses : list[tuple[str, str]], macs : list[tuple[str, str]],
+                   client_hellos : list[bool]) -> list[int]:
+    ''' Direction of every packet of one sample: 1 = sent from the DTLS client side, 0 = from the server side.
+
+        The client side is the side that sent the first ClientHello
+        (if the sample has no ClientHello: the side that sent the first packet).
+
+        The sides are found by MAC address. The capture machine sends or receives every packet,
+        so its MAC address is in every packet, as source or destination. MAC addresses in every packet:
+            1       it is the capture machine (the other side changed, e.g. router -> direct LAN connection)
+            2       every packet goes between the same two machines, either of them can be used
+            0       the capture machine changed its MAC (e.g. Wi-Fi -> Ethernet), we use IP addresses instead
+        A packet is from the client side if it is sent by the capture machine exactly when
+        the first ClientHello is.
+
+        We use MAC and not IP addresses because WebRTC can switch from IPv4 to IPv6 in the middle
+        of a handshake: the IP addresses of both sides change, the MAC addresses do not. '''
+    if True in client_hellos:
+        first_client_hello = client_hellos.index(True)
+    else:
+        first_client_hello = 0
+
+    # MAC addresses that are in every packet
+    common_macs = set(macs[0])
+    for source_mac, destination_mac in macs:
+        common_macs = common_macs & {source_mac, destination_mac}
+
+    if len(common_macs) == 0:
+        return get_directions_by_ip(addresses, first_client_hello)
+
+    # with 2 common MACs this can also be the other machine: the directions come out the same.
+    # sorted() only makes the choice the same in every run
+    capture_mac = sorted(common_macs)[0]
+
+    first_client_hello_source, _ = macs[first_client_hello]
+    client_is_capture_machine = first_client_hello_source == capture_mac
+
+    directions = []
+    for source_mac, _ in macs:
+        sent_by_capture_machine = source_mac == capture_mac
+        if sent_by_capture_machine == client_is_capture_machine:
+            directions.append(1)
+        else:
+            directions.append(0)
 
     return directions
 
@@ -187,7 +229,8 @@ def read_samples(path : str, payload_bytes : int) -> dict[str, dict]:
         form one sample (here: one DTLS handshake). Returns
             {sample_id: {"label": str,
                          "packets": [nPrint vector of every packet],
-                         "addresses": [(source, destination) of every packet],
+                         "addresses": [(source, destination) IP address of every packet],
+                         "macs": [(source, destination) MAC address of every packet],
                          "client_hellos": [is every packet a ClientHello]}}
         The lists are in file order, and element i of every list belongs to packet i. '''
     samples = {}
@@ -206,12 +249,14 @@ def read_samples(path : str, payload_bytes : int) -> dict[str, dict]:
                     "label": label,
                     "packets": [],
                     "addresses": [],
+                    "macs": [],
                     "client_hellos": [],
                 }
 
             sample = samples[sample_id]
             sample["packets"].append(encode_packet(frame, payload_bytes))
             sample["addresses"].append(get_addresses(frame))
+            sample["macs"].append((frame.src, frame.dst))
             sample["client_hellos"].append(is_client_hello(frame))
 
     return samples
@@ -228,8 +273,8 @@ def load_pcapml(path : str, n_packets : int | None, payload_bytes : int,
         Missing packets are filled with -1.
 
         With direction = True every packet gets one more column pkt{j}_dir (see get_directions).
-        It is computed from the addresses, so the address columns can be dropped later
-        without losing the direction. '''
+        It is computed from the MAC addresses (IP addresses as a fallback), so the address columns
+        can be dropped later without losing the direction. '''
     samples = read_samples(path, payload_bytes)
 
     if n_packets is None:
@@ -252,7 +297,7 @@ def load_pcapml(path : str, n_packets : int | None, payload_bytes : int,
 
         # direction is computed on all packets, before cutting to n_packets
         if direction:
-            directions = get_directions(sample["addresses"], sample["client_hellos"])
+            directions = get_directions(sample["addresses"], sample["macs"], sample["client_hellos"])
 
             packets_with_direction = []
             for packet_bits, packet_direction in zip(packets, directions):
