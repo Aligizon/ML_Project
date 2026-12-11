@@ -11,3 +11,5 @@ data/*
 !data/app_case_study.pcapng
 
 __pycache__/
+
+Project_final.ipynb

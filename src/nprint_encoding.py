@@ -280,6 +280,45 @@ def load_pcapml(path : str, n_packets : int | None, payload_bytes : int,
     return X, y
 
 
+# reading the table back
+
+def column_fields(columns : pd.Index) -> pd.Index:
+    ''' Field of every column: pkt3_ipv4_ttl_5 -> ipv4_ttl, pkt3_payload_bit_17 -> payload_bit, pkt3_dir -> dir. '''
+    without_packet = columns.str.replace(r"^pkt\d+_", "", regex=True)
+    without_bit = without_packet.str.replace(r"_\d+$", "", regex=True)
+    return without_bit
+
+
+def column_packets(columns : pd.Index) -> np.ndarray:
+    ''' Packet index of every column: pkt3_ipv4_ttl_5 -> 3. '''
+    packet_numbers = columns.str.extract(r"^pkt(\d+)_")[0]
+    return packet_numbers.astype(int).to_numpy()
+
+
+def field_value(X : pd.DataFrame, packet_index : int, field : str, width : int,
+                first_bit : int = 0) -> pd.Series:
+    ''' Integer value of one field of one packet, rebuilt from its bit columns.
+        Example: field_value(X, 1, "udp_len", 16) -> UDP length of the second packet of every sample.
+        For payload bytes use field="payload_bit": byte 2 is field_value(X, j, "payload_bit", 8, first_bit=16).
+        -1 if the sample has no packet at this position.
+        X must still contain all bit columns of the field (use the table before constant columns are dropped). '''
+    bit_columns = []
+    for bit_index in range(first_bit, first_bit + width):
+        bit_columns.append(f"pkt{packet_index}_{field}_{bit_index}")
+
+    bits = X[bit_columns].to_numpy().astype(np.int64)
+
+    values = np.zeros(len(X), dtype=np.int64)
+    for bit_position in range(width):
+        bit = np.clip(bits[:, bit_position], 0, 1)  # -1 counts as 0 here, fixed below
+        values = values * 2 + bit
+
+    packet_missing = (bits == -1).any(axis=1)
+    values[packet_missing] = -1
+
+    return pd.Series(values, index=X.index, name=f"pkt{packet_index}_{field}")
+
+
 # feature importance
 
 def importance_table(columns : list[str], importances : list[float]) -> pd.DataFrame:
